@@ -586,6 +586,23 @@ class TPUModelRunner(GPUModelRunner):
             or self.speculative_config.method == "dflash"
         )
 
+    @property
+    def _is_pcp_dspark_producer(self) -> bool:
+        spec = getattr(self, "speculative_config", None) or getattr(
+            self.vllm_config, "speculative_config", None
+        )
+        kv_transfer_config = getattr(self.vllm_config, "kv_transfer_config", None)
+        return bool(
+            getattr(self, "_pcp_enabled", False)
+            and spec is not None
+            and getattr(spec, "method", None) == "dspark"
+            and kv_transfer_config is not None
+            and getattr(kv_transfer_config, "is_kv_producer", False)
+            and not getattr(kv_transfer_config, "is_kv_consumer", False)
+            and getattr(kv_transfer_config, "kv_role", None)
+            not in ("kv_consumer", "kv_both")
+        )
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -840,7 +857,21 @@ class TPUModelRunner(GPUModelRunner):
         # are ints here; the config field's own type also admits str and None.
         compile_sizes = vllm_config.compilation_config.compile_sizes
         assert compile_sizes, "TPUPlatform sets compile_sizes"
-        self.num_tokens_paddings: list[int] = [int(size) for size in compile_sizes]
+        raw_paddings = [int(size) for size in compile_sizes]
+        max_batched_tokens = int(self.scheduler_config.max_num_batched_tokens)
+        capped_paddings = self.sequence_layout_planner.cap_local_token_paddings(
+            raw_paddings, max_batched_tokens
+        )
+        if capped_paddings and raw_paddings and capped_paddings[-1] < max(raw_paddings):
+            logger.info(
+                "Capped local token buckets for partial layout at %d (was %d).",
+                capped_paddings[-1],
+                max(raw_paddings),
+            )
+            vllm_config.compilation_config.compile_sizes = cast(
+                list[int | str], list(capped_paddings)
+            )
+        self.num_tokens_paddings: list[int] = capped_paddings
         # Override parent's max_num_tokens with the last (largest) padding
         # bucket so all CPU staging buffers cover it.
         self.max_num_tokens = self.num_tokens_paddings[-1]
@@ -895,15 +926,16 @@ class TPUModelRunner(GPUModelRunner):
             self.mrope_positions = self._make_buffer(
                 3, self.max_num_tokens + 1, dtype=torch.int32
             )
+        req_buf_len = max(self.max_num_tokens, self.max_num_reqs)
         self.query_start_loc_cpu = torch.zeros(
-            self.max_num_tokens + 1,
+            req_buf_len + 1,
             dtype=torch.int32,
             device="cpu",
             pin_memory=PIN_MEMORY,
         )
         self.query_start_loc_np = self.query_start_loc_cpu.numpy()
         self.seq_lens_cpu = torch.zeros(
-            self.max_num_tokens, dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
+            req_buf_len, dtype=torch.int32, device="cpu", pin_memory=PIN_MEMORY
         )
         self.seq_lens_np = self.seq_lens_cpu.numpy()
         if self.supports_mm_inputs:
@@ -913,7 +945,7 @@ class TPUModelRunner(GPUModelRunner):
                 device="cpu",
                 pin_memory=PIN_MEMORY,
             )
-        self.arange_np = np.arange(self.max_num_tokens, dtype=np.int64)
+        self.arange_np = np.arange(req_buf_len, dtype=np.int64)
         self.num_reqs_paddings = _get_req_paddings(
             min_req_size=MIN_NUM_SEQS, max_req_size=self.max_num_reqs
         )
@@ -3383,7 +3415,10 @@ class TPUModelRunner(GPUModelRunner):
                     )
                     + (0,) * (target_num_reqs - num_reqs)
                 )
-                if layout_plan.kind is SequenceLayoutKind.ALL
+                if (
+                    layout_plan.kind is SequenceLayoutKind.ALL
+                    or sequence_layout_planner.retains_request_replay_starts
+                )
                 else None
             ),
             mamba_state_indices=mamba_state_indices,
@@ -3607,8 +3642,13 @@ class TPUModelRunner(GPUModelRunner):
             and kv_transfer_config.is_kv_producer
             and not kv_transfer_config.is_kv_consumer
             # Async scheduling substitutes the drafts proposed on the final
-            # prefill step into the next step, so it still needs them.
-            and not self.vllm_config.scheduler_config.async_scheduling
+            # prefill step into the next step, so non-PCP producers still need
+            # them. PCP producers only ever run prefill handoff and never
+            # propose draft tokens.
+            and (
+                not self.vllm_config.scheduler_config.async_scheduling
+                or getattr(self, "_pcp_enabled", False)
+            )
         ):
             return False
         for req_id, count in scheduler_output.num_scheduled_tokens.items():
@@ -3835,18 +3875,21 @@ class TPUModelRunner(GPUModelRunner):
             # safe to do for a zero-token step since no collectives are
             # triggered.
             return self.kv_connector_no_forward(scheduler_output, self.vllm_config)
-        if self._pcp_enabled and self._mtp_enabled:
+        if (self._pcp_enabled and self._mtp_enabled) or self._is_pcp_dspark_producer:
             # Validate the actual scheduled span before any forward/collective.
             # Ending exactly at the prompt boundary produces the first output;
             # consuming any generated token would enter unsupported decode or
             # target verification. Let the engine's fatal-error path handle it.
+            mode_label = (
+                "PCP + DSpark producer" if self._is_pcp_dspark_producer else "PCP + MTP"
+            )
             for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
                 req_index = self.input_batch.req_id_to_index[req_id]
                 num_computed = int(self.input_batch.num_computed_tokens_cpu[req_index])
                 num_prompt = int(self.input_batch.num_prompt_tokens[req_index])
                 if num_computed + num_tokens > num_prompt:
                     raise RuntimeError(
-                        "PCP + MTP only supports prefill and the first output "
+                        f"{mode_label} only supports prefill and the first output "
                         "token; refusing decode/verify for "
                         f"request {req_id!r}: num_computed_tokens={num_computed}, "
                         f"num_scheduled_tokens={num_tokens}, "
@@ -3859,8 +3902,18 @@ class TPUModelRunner(GPUModelRunner):
         local_num_chunks, local_max_chunk_reqs = self._count_input_chunks(
             scheduler_output
         )
+        pcp_world = (
+            max(1, int(self.parallel_config.prefill_context_parallel_size))
+            if _get_sequence_layout_planner_for_runner(
+                self
+            ).retains_request_replay_starts
+            else 1
+        )
+        local_sched_tokens = cdiv(
+            scheduler_output.total_num_scheduled_tokens, pcp_world
+        )
         self._dp_target_bucket, target_num_chunks = self._dp_coordinated_step(
-            scheduler_output.total_num_scheduled_tokens,
+            local_sched_tokens,
             local_num_chunks,
             local_num_reqs=local_max_chunk_reqs,
             has_encoder_inputs=bool(scheduler_output.scheduled_encoder_inputs),
@@ -3888,8 +3941,9 @@ class TPUModelRunner(GPUModelRunner):
         batch_composition_stats = None
         if self.phase_based_profiler:
             self.batch_counter += 1
-            padded_total_tokens = _get_padded_token_len(
-                self.num_tokens_paddings, scheduler_output.total_num_scheduled_tokens
+            padded_total_tokens = (
+                _get_padded_token_len(self.num_tokens_paddings, local_sched_tokens)
+                * pcp_world
             )
             batch_composition_stats = runner_utils.get_batch_composition_stats(
                 batch_id=self.batch_counter,
@@ -5769,6 +5823,7 @@ class TPUModelRunner(GPUModelRunner):
             num_reqs=num_reqs,
             kv_cache_initialized=kv_cache_initialized,
         )
+        self._last_sequence_layout_plan = dummy_layout_plan
 
         if self.kv_cache_config is not None:
             # Dummy compact-mamba slot ids (all null slot 0): the dummy run
@@ -6190,7 +6245,11 @@ class TPUModelRunner(GPUModelRunner):
         """Row counts a verify chunk's logits and its target rows are padded
         to; empty when no step verifies drafts. Prefill-only MTP skips
         _precompile_rejection_sampler(), so it has none either."""
-        if self.speculative_config is None or (self._pcp_enabled and self._mtp_enabled):
+        if (
+            self.speculative_config is None
+            or (self._pcp_enabled and self._mtp_enabled)
+            or self._is_pcp_dspark_producer
+        ):
             return []
         max_target_rows = (
             self.structured_decoding_manager.target_grammar_bitmask_cpu.shape[0]
@@ -6639,6 +6698,12 @@ class TPUModelRunner(GPUModelRunner):
                         "for prefill-only PCP MTP K1"
                     )
                     self._warmup_pcp_mtp_prefill()
+                elif self._is_pcp_dspark_producer:
+                    logger.info(
+                        "Skipping rejection replay and decode/verify warmup "
+                        "for prefill-only PCP DSpark producer"
+                    )
+                    self._warmup_pcp_mtp_prefill(label="PCP DSpark")
                 else:
                     self._precompile_rejection_sampler()
                     self._precompile_spec_logprobs()
@@ -6649,10 +6714,10 @@ class TPUModelRunner(GPUModelRunner):
                     # through the real two-phase spec-decode path.
                     self._warmup_spec_decode()
 
-    def _warmup_pcp_mtp_prefill(self) -> None:
-        """Warm the real PCP MTP K1 prefill proposal and nothing else.
+    def _warmup_pcp_mtp_prefill(self, *, label: str = "PCP MTP") -> None:
+        """Warm the real prefill-only PCP draft path (MTP K1 or DSpark handoff).
 
-        The real path may fail once while its draft forward is being cold
+        The real path may fail once while its draft graph is being cold
         compiled. Run one bounded retry during startup so no live request
         becomes the compiler probe.
 
@@ -6667,17 +6732,17 @@ class TPUModelRunner(GPUModelRunner):
         n0 = self.num_xla_graphs
         with (
             _suspend_kv_transfer_group(),
-            self._precompile_timed("PCP MTP real prefill warmup"),
+            self._precompile_timed(f"{label} real prefill warmup"),
         ):
             if not self._warmup_one_pcp_mtp_prefill(P, quiet=True):  # noqa: SIM102 (retry)
                 if not self._warmup_one_pcp_mtp_prefill(P):
                     raise RuntimeError(
-                        "PCP MTP prefill warmup failed after retry; refusing "
-                        "to start a producer whose first live proposal would "
+                        f"{label} prefill warmup failed after retry; refusing "
+                        "to start a producer whose first live request would "
                         "hit the same failure"
                     )
         logger.info(
-            "PCP MTP prefill warmup compiled %d graphs", self.num_xla_graphs - n0
+            "%s prefill warmup compiled %d graphs", label, self.num_xla_graphs - n0
         )
 
     def _warmup_one_pcp_mtp_prefill(self, P: int, quiet: bool = False) -> bool:
